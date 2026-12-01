@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+Modifica massiva di `minReplicas: <vecchio>` -> `minReplicas: <nuovo>` su N repository GitLab,
+con commit (via API, nessun clone locale) e trigger della pipeline di build.
+
+Uso:
+    pip install requests
+    python gitlab_bulk_min_replicas.py --dry-run     # solo anteprima, non scrive nulla
+    python gitlab_bulk_min_replicas.py               # esegue davvero
+"""
+
+import csv
+import re
+import sys
+import time
+import argparse
+import urllib.parse
+from datetime import datetime
+
+import requests
+
+# ============================ CONFIGURAZIONE ============================
+
+GITLAB_URL = "https://gitlab.example.com"          # senza slash finale
+PAT_TOKEN = "glpat-XXXXXXXXXXXXXXXXXXXX"           # scope richiesto: api
+
+# Sorgente dei progetti: usa UNO dei due
+GROUP_ID = 1234                                    # ID o path del gruppo (include sottogruppi)
+PROJECT_IDS = []                                   # in alternativa: lista esplicita di ID/path
+
+OLD_VALUE = "1"                                    # valore da sostituire
+NEW_VALUE = "3"                                    # nuovo valore
+
+# File da modificare. Se vuoto, cerca "minReplicas" in tutta la repo (blob search).
+FILE_PATHS = []                                    # es. ["helm/values.yaml", "k8s/hpa.yaml"]
+SEARCH_FILE_EXTENSIONS = (".yaml", ".yml")         # usato solo se FILE_PATHS è vuoto
+
+BRANCH = None                                      # None = default branch di ogni progetto
+COMMIT_MESSAGE = f"chore: set minReplicas from {OLD_VALUE} to {NEW_VALUE}"
+TRIGGER_PIPELINE = True                            # POST /pipeline dopo il commit
+PIPELINE_VARIABLES = {}                            # es. {"BUILD_ONLY": "true"}
+
+# Rate limiting
+MIN_DELAY_BETWEEN_CALLS = 0.5                      # secondi tra una chiamata e l'altra
+DELAY_BETWEEN_PROJECTS = 2.0                       # pausa extra tra un progetto e l'altro
+MAX_RETRIES = 6
+DEFAULT_429_WAIT = 60                              # se manca l'header Retry-After
+
+REPORT_FILE = f"report_{datetime.now():%Y%m%d_%H%M%S}.csv"
+
+# Regex: cattura "minReplicas:" + valore numerico + eventuale commento a fine riga.
+# Sostituisce solo se il valore attuale == OLD_VALUE (gestisce anche indentazione e commenti).
+PATTERN = re.compile(r"(?m)^(?P<pre>[ \t]*(?:-[ \t]+)?minReplicas:[ \t]*)(?P<val>\d+)(?P<post>[ \t]*(?:#.*)?)$")
+
+# =======================================================================
+
+API = f"{GITLAB_URL}/api/v4"
+session = requests.Session()
+session.headers.update({"PRIVATE-TOKEN": PAT_TOKEN})
+_last_call = 0.0
+
+
+def request(method, path, **kwargs):
+    """Wrapper con throttling, gestione 429 (Retry-After) e retry su 5xx."""
+    global _last_call
+    url = path if path.startswith("http") else f"{API}{path}"
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        elapsed = time.time() - _last_call
+        if elapsed < MIN_DELAY_BETWEEN_CALLS:
+            time.sleep(MIN_DELAY_BETWEEN_CALLS - elapsed)
+
+        try:
+            resp = session.request(method, url, timeout=60, **kwargs)
+        except requests.RequestException as e:
+            wait = 2 ** attempt
+            print(f"    ! errore di rete ({e}), retry tra {wait}s")
+            time.sleep(wait)
+            continue
+        finally:
+            _last_call = time.time()
+
+        if resp.status_code == 429:
+            wait = int(resp.headers.get("Retry-After", DEFAULT_429_WAIT)) + 1
+            print(f"    ! rate limit (429), attendo {wait}s (tentativo {attempt}/{MAX_RETRIES})")
+            time.sleep(wait)
+            continue
+
+        if resp.status_code >= 500:
+            wait = 2 ** attempt
+            print(f"    ! errore {resp.status_code}, retry tra {wait}s")
+            time.sleep(wait)
+            continue
+
+        # Se stiamo per esaurire la quota, rallenta preventivamente
+        remaining = resp.headers.get("RateLimit-Remaining")
+        reset = resp.headers.get("RateLimit-ResetTime")
+        if remaining is not None and remaining.isdigit() and int(remaining) < 5:
+            print(f"    ~ quota quasi esaurita (remaining={remaining}, reset={reset}), pausa 30s")
+            time.sleep(30)
+
+        return resp
+
+    raise RuntimeError(f"Troppi tentativi falliti per {method} {url}")
+
+
+def paginate(path, params=None):
+    params = dict(params or {})
+    params.setdefault("per_page", 100)
+    page = 1
+    while True:
+        params["page"] = page
+        resp = request("GET", path, params=params)
+        resp.raise_for_status()
+        yield from resp.json()
+        next_page = resp.headers.get("X-Next-Page")
+        if not next_page:
+            break
+        page = int(next_page)
+
+
+def list_projects():
+    if PROJECT_IDS:
+        for pid in PROJECT_IDS:
+            resp = request("GET", f"/projects/{urllib.parse.quote(str(pid), safe='')}")
+            resp.raise_for_status()
+            yield resp.json()
+    else:
+        gid = urllib.parse.quote(str(GROUP_ID), safe="")
+        yield from paginate(
+            f"/groups/{gid}/projects",
+            {"include_subgroups": "true", "archived": "false", "simple": "true"},
+        )
+
+
+def find_files(project_id, ref):
+    """Ritorna i path dei file da modificare."""
+    if FILE_PATHS:
+        return list(FILE_PATHS)
+    resp = request("GET", f"/projects/{project_id}/search",
+                   params={"scope": "blobs", "search": "minReplicas", "per_page": 100})
+    resp.raise_for_status()
+    paths = {r["path"] for r in resp.json() if r["path"].endswith(SEARCH_FILE_EXTENSIONS)}
+    return sorted(paths)
+
+
+def get_file(project_id, path, ref):
+    resp = request("GET", f"/projects/{project_id}/repository/files/{urllib.parse.quote(path, safe='')}/raw",
+                   params={"ref": ref})
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.text
+
+
+def replace_min_replicas(content):
+    """Sostituisce OLD_VALUE -> NEW_VALUE. Ritorna (nuovo_contenuto, n_modifiche)."""
+    count = 0
+
+    def _sub(m):
+        nonlocal count
+        if m.group("val") == OLD_VALUE:
+            count += 1
+            return f"{m.group('pre')}{NEW_VALUE}{m.group('post')}"
+        return m.group(0)
+
+    return PATTERN.sub(_sub, content), count
+
+
+def process_project(project, dry_run):
+    pid = project["id"]
+    name = project["path_with_namespace"]
+    ref = BRANCH or project.get("default_branch")
+    if not ref:
+        return "SKIPPED", "nessun default branch (repo vuota?)", ""
+
+    paths = find_files(pid, ref)
+    if not paths:
+        return "SKIPPED", "nessun file con minReplicas", ""
+
+    actions, changed_files = [], []
+    for path in paths:
+        content = get_file(pid, path, ref)
+        if content is None:
+            continue
+        new_content, n = replace_min_replicas(content)
+        if n > 0:
+            actions.append({"action": "update", "file_path": path, "content": new_content})
+            changed_files.append(f"{path}({n})")
+
+    if not actions:
+        return "SKIPPED", f"nessun 'minReplicas: {OLD_VALUE}' trovato", ""
+
+    if dry_run:
+        return "DRY-RUN", "modificherebbe: " + ", ".join(changed_files), ""
+
+    resp = request("POST", f"/projects/{pid}/repository/commits",
+                   json={"branch": ref, "commit_message": COMMIT_MESSAGE, "actions": actions})
+    if resp.status_code not in (200, 201):
+        return "ERROR", f"commit fallito [{resp.status_code}]: {resp.text[:200]}", ""
+    commit_id = resp.json()["short_id"]
+
+    pipeline_info = ""
+    if TRIGGER_PIPELINE:
+        body = {"ref": ref}
+        if PIPELINE_VARIABLES:
+            body["variables"] = [{"key": k, "value": v} for k, v in PIPELINE_VARIABLES.items()]
+        pr = request("POST", f"/projects/{pid}/pipeline", json=body)
+        if pr.status_code in (200, 201):
+            pipeline_info = pr.json().get("web_url", "")
+        else:
+            return "PARTIAL", f"commit {commit_id} ok, pipeline fallita [{pr.status_code}]: {pr.text[:200]}", ""
+
+    return "OK", f"commit {commit_id}: " + ", ".join(changed_files), pipeline_info
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="non committa né triggera nulla")
+    args = parser.parse_args()
+
+    print(f"Modalità: {'DRY-RUN' if args.dry_run else 'ESECUZIONE REALE'} | minReplicas {OLD_VALUE} -> {NEW_VALUE}")
+    results = []
+
+    with open(REPORT_FILE, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["project", "status", "details", "pipeline_url"])
+
+        for i, project in enumerate(list_projects(), 1):
+            name = project["path_with_namespace"]
+            print(f"[{i}] {name}")
+            try:
+                status, details, pipeline = process_project(project, args.dry_run)
+            except Exception as e:  # un errore su un repo non deve fermare gli altri
+                status, details, pipeline = "ERROR", str(e), ""
+            print(f"    -> {status}: {details} {pipeline}")
+            writer.writerow([name, status, details, pipeline])
+            f.flush()
+            results.append(status)
+            time.sleep(DELAY_BETWEEN_PROJECTS)
+
+    print("\n=== RIEPILOGO ===")
+    for s in sorted(set(results)):
+        print(f"{s}: {results.count(s)}")
+    print(f"Report: {REPORT_FILE}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
