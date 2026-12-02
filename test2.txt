@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""
+Legge un file .txt con una repository per riga e produce un CSV "repository,project_id".
+
+Formati accettati per ogni riga:
+    group/subgroup/repo
+    https://gitlab.example.com/group/subgroup/repo(.git)
+    git@gitlab.example.com:group/subgroup/repo.git
+Righe vuote e righe che iniziano con # vengono ignorate.
+
+Uso:
+    pip install requests
+    python gitlab_repo_ids.py repos.txt            # genera repos.csv
+    python gitlab_repo_ids.py repos.txt -o out.csv # nome output personalizzato
+"""
+
+import argparse
+import csv
+import os
+import re
+import sys
+import time
+import urllib.parse
+
+import requests
+
+# ============================ CONFIGURAZIONE ============================
+
+GITLAB_URL = "https://gitlab.example.com"          # senza slash finale
+PAT_TOKEN = "glpat-XXXXXXXXXXXXXXXXXXXX"           # scope richiesto: read_api
+
+# "/path/to/ca.pem" -> usa la CA interna | False -> nessuna verifica SSL | True -> standard
+SSL_VERIFY = False
+
+MIN_DELAY_BETWEEN_CALLS = 0.3                      # secondi tra una chiamata e l'altra
+MAX_RETRIES = 6
+DEFAULT_429_WAIT = 60
+
+# =======================================================================
+
+API = f"{GITLAB_URL}/api/v4"
+session = requests.Session()
+session.headers.update({"PRIVATE-TOKEN": PAT_TOKEN})
+session.verify = SSL_VERIFY
+if SSL_VERIFY is False:
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+def normalize(line):
+    """Riduce URL / SSH / path al solo 'namespace/repo'. Ritorna None per righe da ignorare."""
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    line = re.sub(r"^git@[^:]+:", "", line)          # git@host:group/repo.git
+    line = re.sub(r"^https?://[^/]+/", "", line)     # https://host/group/repo
+    line = re.sub(r"\.git$", "", line)
+    return line.strip("/")
+
+
+def get_project(path):
+    """Ritorna (project_id, status)."""
+    url = f"{API}/projects/{urllib.parse.quote(path, safe='')}"
+    for attempt in range(1, MAX_RETRIES + 1):
+        time.sleep(MIN_DELAY_BETWEEN_CALLS)
+        try:
+            resp = session.get(url, params={"simple": "true"}, timeout=60)
+        except requests.RequestException as e:
+            wait = 2 ** attempt
+            print(f"    ! errore di rete ({e}), retry tra {wait}s")
+            time.sleep(wait)
+            continue
+
+        if resp.status_code == 200:
+            return resp.json()["id"], "OK"
+        if resp.status_code == 404:
+            return "", "NOT_FOUND"
+        if resp.status_code in (401, 403):
+            return "", f"AUTH_ERROR_{resp.status_code}"
+        if resp.status_code == 429:
+            wait = int(resp.headers.get("Retry-After", DEFAULT_429_WAIT)) + 1
+            print(f"    ! rate limit (429), attendo {wait}s")
+            time.sleep(wait)
+            continue
+        if resp.status_code >= 500:
+            time.sleep(2 ** attempt)
+            continue
+        return "", f"HTTP_{resp.status_code}"
+    return "", "RETRIES_EXHAUSTED"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("input", help="file .txt con una repository per riga")
+    parser.add_argument("-o", "--output", help="CSV di output (default: stesso nome dell'input, estensione .csv)")
+    args = parser.parse_args()
+
+    output = args.output or os.path.splitext(args.input)[0] + ".csv"
+
+    with open(args.input, encoding="utf-8") as f:
+        repos = [r for r in (normalize(line) for line in f) if r]
+
+    print(f"{len(repos)} repository da risolvere -> {output}")
+    not_ok = 0
+
+    with open(output, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["repository", "project_id", "status"])
+        for i, repo in enumerate(repos, 1):
+            pid, status = get_project(repo)
+            print(f"[{i}/{len(repos)}] {repo} -> {pid or '-'} ({status})")
+            writer.writerow([repo, pid, status])
+            f.flush()
+            if status != "OK":
+                not_ok += 1
+
+    print(f"\nFatto. Risolte: {len(repos) - not_ok}, con problemi: {not_ok}")
+    return 1 if not_ok else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
